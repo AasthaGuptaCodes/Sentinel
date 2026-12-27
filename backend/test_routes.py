@@ -89,3 +89,17 @@ class RoutingTests(unittest.TestCase):
         self.upstream = httpx.Response(200, json={"routes": [{"duration": "1s"}]})
         response = self.client.post("/routes", json=self.payload, headers=self.headers)
         self.assertEqual(response.status_code, 502)
+
+    def test_hosted_lookup_limit_rejects_extra_calls_before_google(self):
+        limited = create_app(self.key, self.token, requests_per_minute=1,
+                             transport=httpx.MockTransport(self.record_empty_response))
+        with TestClient(limited) as client:
+            self.assertEqual(client.post("/routes", json=self.payload, headers=self.headers).status_code, 200)
+            response = client.post("/routes", json=self.payload, headers=self.headers)
+            self.assertEqual(response.status_code, 429)
+            self.assertEqual(response.headers["Retry-After"], "60")
+        self.assertEqual(len(self.calls), 1)
+
+    def record_empty_response(self, request):
+        self.calls.append(request)
+        return httpx.Response(200, json={"routes": []})

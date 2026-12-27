@@ -1,9 +1,11 @@
 """Private route lookup for the SENTINEL Android debug app."""
 
+from collections import deque
 from contextlib import asynccontextmanager
 import os
 import re
 from secrets import compare_digest
+from time import monotonic
 from typing import Annotated, Literal
 
 import httpx
@@ -93,7 +95,8 @@ def read_google_routes(payload: dict) -> Routes:
     return Routes(routes=routes)
 
 
-def create_app(google_key: str, pairing_token: str, *, transport: httpx.AsyncBaseTransport | None = None):
+def create_app(google_key: str, pairing_token: str, *, transport: httpx.AsyncBaseTransport | None = None,
+               requests_per_minute: int = 0):
     if not KEY_PATTERN.fullmatch(google_key) or not TOKEN_PATTERN.fullmatch(pairing_token):
         raise RuntimeError("Set the local Google key and pairing token using backend/setup_local.py.")
 
@@ -106,6 +109,7 @@ def create_app(google_key: str, pairing_token: str, *, transport: httpx.AsyncBas
             yield
 
     app = FastAPI(title="SENTINEL routing", lifespan=lifespan)
+    request_times = deque()
 
     def authorize(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
         if credentials is None or not TOKEN_PATTERN.fullmatch(credentials.credentials) or not compare_digest(
@@ -125,6 +129,14 @@ def create_app(google_key: str, pairing_token: str, *, transport: httpx.AsyncBas
     @app.post("/routes", dependencies=[Depends(authorize)])
     async def routes(data: RouteRequest, request: Request, response: Response) -> Routes:
         response.headers["Cache-Control"] = "no-store"
+        if requests_per_minute:
+            now = monotonic()
+            while request_times and now - request_times[0] >= 60:
+                request_times.popleft()
+            if len(request_times) >= requests_per_minute:
+                raise HTTPException(429, "Too many route lookups. Try again in a minute.",
+                                    headers={"Retry-After": "60"})
+            request_times.append(now)
         try:
             google = await request.app.state.google_client.post(
                 GOOGLE_ROUTES_URL,
@@ -160,4 +172,5 @@ def from_environment():
     return create_app(
         os.environ.get("SENTINEL_GOOGLE_ROUTES_KEY", ""),
         os.environ.get("SENTINEL_PAIRING_TOKEN", ""),
+        requests_per_minute=max(0, int(os.environ.get("SENTINEL_ROUTE_REQUESTS_PER_MINUTE", "0"))),
     )
