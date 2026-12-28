@@ -10,12 +10,17 @@ final class LiveSettings {
     final int offRouteSeconds;
     final int recoverySeconds;
     final int gapSeconds;
+    final int longStopSeconds;
     final boolean offRouteNudge;
     final boolean gapNudge;
+    final boolean longStopNudge;
+    final boolean directionNudge;
 
     LiveSettings(int marginMetres, int offRouteSeconds, int recoverySeconds, int gapSeconds,
-                 boolean offRouteNudge, boolean gapNudge) {
-        if (marginMetres < 1 || offRouteSeconds < 1 || recoverySeconds < 1 || gapSeconds <= 5) {
+                 int longStopSeconds, boolean offRouteNudge, boolean gapNudge, boolean longStopNudge,
+                 boolean directionNudge) {
+        if (marginMetres < 1 || offRouteSeconds < 1 || recoverySeconds < 1
+                || gapSeconds <= 5 || longStopSeconds < 1) {
             throw new IllegalArgumentException("Use positive whole numbers and a GPS gap above 5 seconds.");
         }
         this.marginMetres = marginMetres;
@@ -24,6 +29,9 @@ final class LiveSettings {
         this.gapSeconds = gapSeconds;
         this.offRouteNudge = offRouteNudge;
         this.gapNudge = gapNudge;
+        this.longStopSeconds = longStopSeconds;
+        this.longStopNudge = longStopNudge;
+        this.directionNudge = directionNudge;
     }
 
     static LiveSettings load(Context context) {
@@ -31,7 +39,9 @@ final class LiveSettings {
         return new LiveSettings(
                 saved.getInt("margin", 50), saved.getInt("off_route_wait", 30),
                 saved.getInt("recovery_wait", 15), saved.getInt("gap_wait", 15),
-                saved.getBoolean("off_route_nudge", true), saved.getBoolean("gap_nudge", true));
+                saved.getInt("long_stop_wait", 180), saved.getBoolean("off_route_nudge", true),
+                saved.getBoolean("gap_nudge", true), saved.getBoolean("long_stop_nudge", true),
+                saved.getBoolean("direction_nudge", false));
     }
 
     void save(Context context) {
@@ -42,7 +52,14 @@ final class LiveSettings {
                 .putInt("gap_wait", gapSeconds)
                 .putBoolean("off_route_nudge", offRouteNudge)
                 .putBoolean("gap_nudge", gapNudge)
+                .putInt("long_stop_wait", longStopSeconds)
+                .putBoolean("long_stop_nudge", longStopNudge)
+                .putBoolean("direction_nudge", directionNudge)
                 .apply();
+    }
+
+    boolean anyNudges() {
+        return offRouteNudge || gapNudge || longStopNudge || directionNudge;
     }
 
     RouteWatch newWatch(long startedAt) {

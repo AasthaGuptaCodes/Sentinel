@@ -69,7 +69,7 @@ public final class LockedRouteService extends Service {
         }
         Notification progress = new Notification.Builder(this, RUN_CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("SENTINEL locked-screen test running")
+                .setContentTitle("Sentinel locked-screen test running")
                 .setContentText("Simulated trip. Tap Stop test to end the replay.")
                 .setContentIntent(openApp())
                 .setOngoing(true)
@@ -116,12 +116,17 @@ public final class LockedRouteService extends Service {
         if (!canNudge(manager)) {
             return;
         }
+        long now = SystemClock.elapsedRealtime();
+        NudgeDetails details = NudgeDetails.capture("Sentinel test · Off route",
+                "The pretend cab stayed away from both expected routes for 30 seconds.",
+                System.currentTimeMillis(), now, now, true);
         try {
             manager.notify(ALERT_NOTIFICATION, new Notification.Builder(this, ALERT_CHANNEL)
                     .setSmallIcon(android.R.drawable.ic_dialog_info)
-                    .setContentTitle("SENTINEL test · Off route")
-                    .setContentText("The pretend cab stayed away from both expected routes for 30 seconds.")
-                    .setContentIntent(openApp())
+                    .setContentTitle(details.title)
+                    .setContentText(details.reason)
+                    .setWhen(details.sentAtMillis)
+                    .setContentIntent(NudgeDetailActivity.open(this, ALERT_NOTIFICATION, details))
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
                     .setAutoCancel(true)
                     .build());

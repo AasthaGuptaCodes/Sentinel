@@ -1,1 +1,17 @@
 /DECISIONS.md
+
+# Local credentials and signing files
+.env
+.env.*
+!.env.example
+.cloud-pairing
+*.keystore
+*.jks
+*.p12
+
+# Generated files
+__pycache__/
+.venv/
+.pytest_cache/
+*.apk
+*.aab

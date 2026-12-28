@@ -29,11 +29,16 @@ public final class LiveRouteService extends Service {
     private static final int ONGOING = 4;
     private static final int OFF_ROUTE = 5;
     private static final int GPS_GAP = 6;
+    private static final int LONG_STOP = 7;
+    private static final int REVERSED = 8;
     private static final long LOCATION_INTERVAL_MS = 5_000;
 
     // All service callbacks and screen reads run on the app's main thread. The handoff
     // stays in this process so large route lines do not have to fit in an Intent.
     private static Session pending;
+    private static Location recentFix;
+    private static TripMetrics tripMetrics;
+    private static String previousSummary = "No completed trip in this app session.";
     private static State state = State.stopped("Monitoring is off.");
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -41,6 +46,8 @@ public final class LiveRouteService extends Service {
     private NotificationManager notifications;
     private LocationManager locations;
     private RouteWatch watch;
+    private LongStopWatch stopWatch;
+    private DirectionWatch directionWatch;
     private Session session;
     private long lastFixTime = -1;
     private int fixCount;
@@ -74,12 +81,37 @@ public final class LiveRouteService extends Service {
         }
     }
 
+    static Location recentPosition() {
+        long age = lastReadingAgeMs();
+        return age >= 0 && age <= 30_000 ? new Location(recentFix) : null;
+    }
+
+    static long lastReadingAgeMs() {
+        return recentFix == null ? -1
+                : Math.max(0, SystemClock.elapsedRealtime() - recentFix.getElapsedRealtimeNanos() / 1_000_000L);
+    }
+
+    static String tripSummary() {
+        return tripMetrics == null ? previousSummary
+                : tripMetrics.summary(SystemClock.elapsedRealtime(), state.readingCount);
+    }
+
     static State state() {
         return state;
     }
 
+    static void restoreInterrupted(Context context) {
+        if (!state.active && TripMarker.active(context)) {
+            state = State.stopped("Previous trip interrupted. Start monitoring again to resume.");
+        }
+    }
+
     static void start(Context context, List<RouteLine> routes, LiveSettings settings) {
         if (state.active || routes.isEmpty()) {
+            return;
+        }
+        if (!TripMarker.set(context, true)) {
+            state = State.stopped("Monitoring could not start. Sentinel could not save the trip status.");
             return;
         }
         pending = new Session(routes, settings);
@@ -88,11 +120,13 @@ public final class LiveRouteService extends Service {
             context.startForegroundService(new Intent(context, LiveRouteService.class));
         } catch (IllegalStateException | SecurityException error) {
             pending = null;
-            state = State.stopped("Could not start monitoring. Keep SENTINEL open and try again.");
+            TripMarker.set(context, false);
+            state = State.stopped("Could not start monitoring. Keep Sentinel open and try again.");
         }
     }
 
     static void stop(Context context) {
+        TripMarker.set(context, false);
         pending = null;
         if (!context.stopService(new Intent(context, LiveRouteService.class))) {
             state = State.stopped("Monitoring is off.");
@@ -105,7 +139,7 @@ public final class LiveRouteService extends Service {
         manager.createNotificationChannel(new NotificationChannel(
                 NUDGE_CHANNEL, "Live trip nudges", NotificationManager.IMPORTANCE_DEFAULT));
         return monitorChannelAvailable(manager)
-                && (!(settings.offRouteNudge || settings.gapNudge) || nudgesAvailable(manager));
+                && (!settings.anyNudges() || nudgesAvailable(manager));
     }
 
     private static boolean monitorChannelAvailable(NotificationManager manager) {
@@ -159,10 +193,15 @@ public final class LiveRouteService extends Service {
             long startedAt = SystemClock.elapsedRealtime();
             lastFixTime = startedAt - 1;
             fixCount = 0;
+            tripMetrics = new TripMetrics(startedAt);
             watch = session.settings.newWatch(startedAt);
+            stopWatch = new LongStopWatch(1_000L * session.settings.longStopSeconds);
+            directionWatch = new DirectionWatch(1_000L * session.settings.offRouteSeconds);
             tracking = true;
             notifications.cancel(OFF_ROUTE);
             notifications.cancel(GPS_GAP);
+            notifications.cancel(LONG_STOP);
+            notifications.cancel(REVERSED);
             locations.requestLocationUpdates(provider,
                     new LocationRequest.Builder(LOCATION_INTERVAL_MS)
                             .setQuality(LocationRequest.QUALITY_HIGH_ACCURACY)
@@ -209,22 +248,59 @@ public final class LiveRouteService extends Service {
         }
 
         double nearest = Double.POSITIVE_INFINITY;
-        for (RouteLine route : session.routes) {
-            nearest = Math.min(nearest, route.distanceTo(fix.getLatitude(), fix.getLongitude()));
+        double accuracy = fix.hasAccuracy() ? fix.getAccuracy() : Double.NaN;
+        int plausibleRoutes = 0;
+        int matchedRoute = -1;
+        for (int index = 0; index < session.routes.size(); index++) {
+            double distance = session.routes.get(index).distanceTo(fix.getLatitude(), fix.getLongitude());
+            nearest = Math.min(nearest, distance);
+            if (distance - accuracy <= session.settings.marginMetres) {
+                plausibleRoutes++;
+                matchedRoute = index;
+            }
         }
         RouteWatch.Status previous = watch.status();
-        RouteWatch.Update update = watch.observe(
-                fixTime, nearest, fix.hasAccuracy() ? fix.getAccuracy() : Double.NaN);
+        RouteWatch.Update update = watch.observe(fixTime, nearest, accuracy);
 
-        lastFixTime = fixTime;
-        fixCount++;
         if (update.gap) {
-            sendGapNudge();
+            // The new reading ended a gap. The nudge refers to the earlier GPS fix.
+            stopWatch.clearPending();
+            directionWatch.clearEvidence();
+            sendGapNudge(now);
+        }
+        lastFixTime = fixTime;
+        recentFix = new Location(fix);
+        fixCount++;
+
+        if (session.settings.longStopNudge
+                && stopWatch.observe(fixTime, fix.getLatitude(), fix.getLongitude(), accuracy)) {
+            sendNudge(LONG_STOP, "Long stop",
+                    "Fresh GPS readings stayed within " + LongStopWatch.STOP_RADIUS_METRES
+                            + " metres of the same spot for at least "
+                            + NudgeDetails.duration(session.settings.longStopSeconds) + ".", now, fixTime);
         }
         if (update.offRoute && session.settings.offRouteNudge) {
+            int routeCount = session.routes.size();
+            String routes = routeCount == 1 ? "the expected route"
+                    : "all " + routeCount + " expected routes";
             sendNudge(OFF_ROUTE, "Away from expected routes",
-                    "Your location has stayed away from all expected routes for at least "
-                            + session.settings.offRouteSeconds + " seconds.");
+                    "Fresh GPS readings placed you outside the " + session.settings.marginMetres
+                            + "-metre margin around " + routes + " for at least "
+                            + NudgeDetails.duration(session.settings.offRouteSeconds) + ".", now, fixTime);
+        }
+        if (session.settings.directionNudge) {
+            if (watch.status() == RouteWatch.Status.NEAR && plausibleRoutes == 1
+                    && accuracy <= DirectionWatch.MAX_ACCURACY_METRES) {
+                double progress = session.routes.get(matchedRoute).progressAt(
+                        fix.getLatitude(), fix.getLongitude(), nearest, accuracy);
+                if (directionWatch.observe(fixTime, matchedRoute, progress)) {
+                    sendNudge(REVERSED, "Possible turnaround",
+                            "Recent GPS readings moved at least " + DirectionWatch.MIN_RETREAT_METRES
+                                    + " metres back along the expected route. Check your trip.", now, fixTime);
+                }
+            } else {
+                directionWatch.clearEvidence();
+            }
         }
         publishStatus();
         if (previous != watch.status()) {
@@ -240,9 +316,12 @@ public final class LiveRouteService extends Service {
             finish("Monitoring is off. Check precise location and monitoring notifications.");
             return;
         }
-        if (watch.tick(SystemClock.elapsedRealtime())) {
+        long now = SystemClock.elapsedRealtime();
+        if (watch.tick(now)) {
+            stopWatch.clearPending();
+            directionWatch.clearEvidence();
             publishStatus();
-            sendGapNudge();
+            sendGapNudge(now);
             refreshOngoingNotification();
         }
         if (tracking) {
@@ -250,16 +329,20 @@ public final class LiveRouteService extends Service {
         }
     }
 
-    private void sendGapNudge() {
+    private void sendGapNudge(long now) {
         if (session.settings.gapNudge) {
             sendNudge(GPS_GAP, "Location updates paused",
-                    "SENTINEL could not check your route without fresh location updates.");
+                    "No fresh GPS reading arrived for at least "
+                            + NudgeDetails.duration(session.settings.gapSeconds)
+                            + ". Sentinel paused the route check.",
+                    now, fixCount == 0 ? -1 : lastFixTime);
         }
     }
 
     private void publishStatus() {
+        tripMetrics.observeStatus(watch.status(), SystemClock.elapsedRealtime());
         String message = watch.status().label;
-        if ((session.settings.offRouteNudge || session.settings.gapNudge)
+        if (session.settings.anyNudges()
                 && !nudgesAvailable(notifications)) {
             message += " · Android nudges disabled";
         }
@@ -282,7 +365,7 @@ public final class LiveRouteService extends Service {
                 PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, MONITOR_CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("SENTINEL monitoring · " + session.routes.size()
+                .setContentTitle("Sentinel monitoring · " + session.routes.size()
                         + (session.routes.size() == 1 ? " route" : " routes"))
                 .setContentText(message)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
@@ -293,20 +376,24 @@ public final class LiveRouteService extends Service {
                 .build();
     }
 
-    private void sendNudge(int id, String title, String message) {
+    private void sendNudge(int id, String title, String reason, long now, long lastGpsTime) {
         if (!nudgesAvailable(notifications)) {
             return;
         }
+        NudgeDetails details = NudgeDetails.capture(
+                title, reason, System.currentTimeMillis(), now, lastGpsTime, false);
         try {
             notifications.notify(id, new Notification.Builder(this, NUDGE_CHANNEL)
                     .setSmallIcon(android.R.drawable.ic_dialog_info)
-                    .setContentTitle(title)
-                    .setContentText(message)
-                    .setStyle(new Notification.BigTextStyle().bigText(message))
+                    .setContentTitle(details.title)
+                    .setContentText(details.reason)
+                    .setStyle(new Notification.BigTextStyle().bigText(details.reason))
+                    .setWhen(details.sentAtMillis)
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
                     .setAutoCancel(true)
-                    .setContentIntent(openApp())
+                    .setContentIntent(NudgeDetailActivity.open(this, id, details))
                     .build());
+            tripMetrics.postedNudge();
         } catch (SecurityException ignored) {
             // Permission may change between checking it and posting.
         }
@@ -319,6 +406,7 @@ public final class LiveRouteService extends Service {
     }
 
     private void finish(String message) {
+        TripMarker.set(this, false);
         clearTracking();
         state = State.stopped(message);
         stopForeground(STOP_FOREGROUND_REMOVE);
@@ -326,6 +414,11 @@ public final class LiveRouteService extends Service {
     }
 
     private void clearTracking() {
+        if (tracking && tripMetrics != null) {
+            previousSummary = tripMetrics.summary(SystemClock.elapsedRealtime(), fixCount);
+            tripMetrics = null;
+            recentFix = null;
+        }
         tracking = false;
         handler.removeCallbacksAndMessages(null);
         if (locations != null) {
@@ -336,13 +429,17 @@ public final class LiveRouteService extends Service {
         }
         session = null;
         watch = null;
+        stopWatch = null;
+        directionWatch = null;
     }
 
     @Override
     public void onDestroy() {
         clearTracking();
         if (state.active && pending == null) {
-            state = State.stopped("Monitoring is off.");
+            state = State.stopped(TripMarker.active(this)
+                    ? "Previous trip interrupted. Start monitoring again to resume."
+                    : "Monitoring is off.");
         }
         super.onDestroy();
     }

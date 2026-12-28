@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Proxy;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -17,17 +18,42 @@ import java.util.List;
 import java.util.Locale;
 
 final class RoutesBackend {
-    private static final String ENDPOINT = "http://127.0.0.1:8765/routes";
+    private static final String USB_ORIGIN = "http://127.0.0.1:8765";
     private static final int MAX_RESPONSE_BYTES = 1_048_576;
 
-    static Result find(String pairingCode, double latitude, double longitude,
+    static String hostedOrigin(String input) {
+        String value = input.trim();
+        if (value.isEmpty()) {
+            return "";
+        }
+        URI uri = URI.create(value);
+        String host = uri.getHost();
+        if (!"https".equalsIgnoreCase(uri.getScheme()) || host == null || uri.getUserInfo() != null
+                || uri.getPort() != -1 || uri.getRawQuery() != null || uri.getRawFragment() != null
+                || !(uri.getRawPath().isEmpty() || "/".equals(uri.getRawPath()))) {
+            throw new IllegalArgumentException("Use the hosted service's HTTPS origin.");
+        }
+        host = host.toLowerCase(Locale.ROOT);
+        boolean cloudRun = host.endsWith(".run.app") && !host.equals("run.app");
+        boolean render = host.endsWith(".onrender.com") && !host.equals("onrender.com");
+        if (!cloudRun && !render) {
+            throw new IllegalArgumentException("Use the HTTPS address from Render or Cloud Run.");
+        }
+        return "https://" + host;
+    }
+
+    static Result find(String hostedOrigin, String pairingCode, double latitude, double longitude,
                        MapsLink.Destination destination) throws IOException, JSONException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(ENDPOINT).openConnection(Proxy.NO_PROXY);
+        String verifiedOrigin = hostedOrigin(hostedOrigin);
+        boolean usb = verifiedOrigin.isEmpty();
+        URL url = new URL((usb ? USB_ORIGIN : verifiedOrigin) + "/routes");
+        HttpURLConnection connection = (HttpURLConnection)
+                (usb ? url.openConnection(Proxy.NO_PROXY) : url.openConnection());
         try {
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
             connection.setConnectTimeout(5000);
-            connection.setReadTimeout(20000);
+            connection.setReadTimeout(usb ? 20000 : 90000);
             connection.setRequestMethod("POST");
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
@@ -59,6 +85,12 @@ final class RoutesBackend {
             }
             if (status == 401) {
                 throw new RequestFailure("Pairing code was rejected. Tap Pair routing backend to update it.");
+            }
+            if (status == 429) {
+                throw new RequestFailure("Too many route lookups. Wait a minute and try again.");
+            }
+            if (!usb && (status == 502 || status == 503 || status == 504)) {
+                throw new RequestFailure("The hosted backend or Google Maps is unavailable. Try again shortly.");
             }
             if (status == 422) {
                 throw new RequestFailure("The backend could not use these locations. Check the destination.");

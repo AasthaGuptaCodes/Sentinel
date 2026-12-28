@@ -39,6 +39,11 @@ final class MapsLink {
         }
     }
 
+    static Destination fromCoordinates(String text) {
+        String point = coordinates(text);
+        return point == null ? null : new Destination("Destination pin", point, null);
+    }
+
     static Destination fromSharedText(String text) throws IOException {
         URI uri = extract(text);
         for (int redirects = 0; redirects <= 3; redirects++) {

@@ -9,9 +9,14 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.pm.ApplicationInfo;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.location.Location;
 import android.location.LocationManager;
 import android.net.Uri;
@@ -28,7 +33,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.view.View;
 import android.widget.Button;
-import android.widget.CheckBox;
+import android.widget.Switch;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -47,6 +52,9 @@ public final class MainActivity extends Activity {
     private static final int LIVE_LOCATION_PERMISSION = 4;
     private static final int LIVE_NOTIFICATION_PERMISSION = 5;
     private static final long LOCATION_TIMEOUT_MS = 15000;
+    private static final int INK = Color.rgb(20, 39, 53);
+    private static final int ACCENT = Color.rgb(0, 99, 86);
+    private static final int SCREEN = Color.rgb(235, 243, 246);
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService linkWorker = Executors.newSingleThreadExecutor();
     private Future<?> pendingLink;
@@ -58,8 +66,16 @@ public final class MainActivity extends Activity {
     private Runnable locationTimeout;
     private int shareVersion;
     private boolean confirmed;
+    private boolean tripStartPending;
+    private boolean screenVisible;
+    private int locationPermissionDestination;
+    private int livePermissionRoute;
+    private AlertDialog destinationPicker;
+    private final ExecutorService searchWorker = Executors.newSingleThreadExecutor();
     private MapsLink.Destination destination;
 
+    private ScrollView tripScroll;
+    private LinearLayout monitoringCard;
     private TextView destinationText;
     private TextView locationText;
     private Button confirmButton;
@@ -70,6 +86,7 @@ public final class MainActivity extends Activity {
     private TextView lockedTestText;
     private TextView monitoringStatus;
     private TextView monitoringFeedback;
+    private boolean checkInBusy;
     private Button startMonitoring;
     private Button stopMonitoring;
     private List<RouteLine> liveRoutes = List.of();
@@ -78,8 +95,22 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        LiveRouteService.restoreInterrupted(this);
         createScreen();
         showShare(getIntent());
+        if (state != null && state.containsKey("typed_destination")) {
+            showDestination(new MapsLink.Destination(state.getString("typed_destination"),
+                    state.getString("typed_coordinates"), null));
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        if (destination != null && !Intent.ACTION_SEND.equals(getIntent().getAction())) {
+            state.putString("typed_destination", destination.label);
+            state.putString("typed_coordinates", destination.coordinates);
+        }
     }
 
     @Override
@@ -92,77 +123,168 @@ public final class MainActivity extends Activity {
     }
 
     private void createScreen() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setBackgroundColor(Color.rgb(245, 248, 250));
+        getWindow().setStatusBarColor(INK);
+        getWindow().setNavigationBarColor(INK);
+        tripScroll = new ScrollView(this);
+        tripScroll.setFillViewport(true);
+        tripScroll.setBackgroundColor(SCREEN);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(24), dp(28), dp(24), dp(24));
-        scroll.addView(content);
-        setContentView(scroll);
+        content.setPadding(dp(16), dp(16), dp(16), dp(24));
+        tripScroll.addView(content);
+        setContentView(tripScroll);
 
-        addText(content, "SENTINEL", 16, true);
-        addText(content, "Destination", 26, true);
-        destinationText = addText(content, "", 17, false);
-        mapButton = new Button(this);
-        mapButton.setText("View destination in Maps");
-        mapButton.setVisibility(View.GONE);
-        mapButton.setOnClickListener(view -> {
+        LinearLayout header = addCard(content, INK);
+        TextView title = addText(header, "Sentinel", 28, true);
+        title.setTextColor(Color.WHITE);
+        title.setLetterSpacing(0.01f);
+
+        LinearLayout destinationCard = addCard(content, Color.WHITE);
+        addText(destinationCard, "Destination", 21, true);
+        destinationText = addText(destinationCard, "", 16, false);
+
+        confirmButton = addButton(destinationCard, "Confirm & start monitoring", ButtonStyle.PRIMARY,
+                view -> confirmTrip());
+        addButton(destinationCard, "Choose destination", ButtonStyle.SECONDARY, view -> {
+            if (tripStartPending) {
+                endLocationRequest();
+                endAutomaticStart();
+                clearRouteLookup();
+                locationText.setText("Confirm the destination when ready.");
+            }
+            destinationPicker = DestinationPicker.show(this, searchWorker, selected -> {
+                setIntent(new Intent(Intent.ACTION_MAIN));
+                resetDestination();
+                showDestination(selected);
+            });
+        });
+        confirmButton.setEnabled(false);
+        mapButton = addButton(destinationCard, "View destination in Maps", ButtonStyle.SECONDARY, view -> {
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(destination.mapUrl())));
             } catch (android.content.ActivityNotFoundException error) {
                 locationText.setText("No app could open the destination map.");
             }
         });
-        content.addView(mapButton);
+        mapButton.setVisibility(View.GONE);
 
-        confirmButton = new Button(this);
-        confirmButton.setText("Confirm destination");
-        confirmButton.setEnabled(false);
-        confirmButton.setOnClickListener(view -> {
-            confirmed = true;
-            requestPhoneLocation();
-        });
-        content.addView(confirmButton);
+        TextView locationHeading = addText(destinationCard, "Your current location", 15, true);
+        locationHeading.setPadding(0, dp(12), 0, 0);
+        locationText = addText(destinationCard, "", 15, false);
 
-        addText(content, "Your current location", 22, true);
-        locationText = addText(content, "", 17, false);
         if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-            addTestControls(content);
+            addTripControls(content);
         }
     }
 
-    private void addTestControls(LinearLayout content) {
-        addText(content, "Driving routes", 22, true);
-        routeButton = new Button(this);
-        routeButton.setText("Get driving routes");
+    private void addTripControls(LinearLayout content) {
+        LinearLayout routesCard = addCard(content, Color.WHITE);
+        addText(routesCard, "Driving routes", 21, true);
+        routeText = addText(routesCard, "", 15, false);
+        routeButton = addButton(routesCard, "Get driving routes", ButtonStyle.PRIMARY,
+                view -> getDrivingRoutes());
         routeButton.setEnabled(false);
-        routeButton.setOnClickListener(view -> getDrivingRoutes());
-        content.addView(routeButton);
-        Button pairingButton = new Button(this);
-        pairingButton.setText("Pair routing backend");
-        pairingButton.setOnClickListener(view -> pairRoutingBackend());
-        content.addView(pairingButton);
-        routeText = addText(content, "", 16, false);
-        addMonitoringControls(content);
+        addButton(routesCard, "Pair routing backend", ButtonStyle.SECONDARY,
+                view -> pairRoutingBackend());
 
-        addText(content, "Notifications", 22, true);
-        Button notificationButton = new Button(this);
-        notificationButton.setText("Send test notification");
-        notificationButton.setOnClickListener(view -> requestTestNotification());
-        content.addView(notificationButton);
-        notificationText = addText(content, "", 16, false);
+        monitoringCard = addCard(content, Color.WHITE);
+        addMonitoringControls(monitoringCard);
 
-        Button lockedTest = new Button(this);
-        lockedTest.setText("Start locked-screen test");
-        lockedTest.setOnClickListener(view -> requestLockedTest());
-        content.addView(lockedTest);
-        lockedTestText = addText(content, "Uses a pretend trip. No destination or GPS reading is needed.",
-                16, false);
+        LinearLayout testCard = addCard(content, Color.WHITE);
+        LinearLayout testPanel = new LinearLayout(this);
+        testPanel.setOrientation(LinearLayout.VERTICAL);
+        testPanel.setVisibility(View.GONE);
+        addButton(testCard, "Show test tools", ButtonStyle.SECONDARY, view -> {
+            boolean expand = testPanel.getVisibility() != View.VISIBLE;
+            testPanel.setVisibility(expand ? View.VISIBLE : View.GONE);
+            ((Button) view).setText(expand ? "Hide test tools" : "Show test tools");
+        });
+        testCard.addView(testPanel);
+
+        addButton(testPanel, "Send test notification", ButtonStyle.SECONDARY,
+                view -> requestTestNotification());
+        notificationText = addText(testPanel, "", 14, false);
+        addButton(testPanel, "Start locked-screen test", ButtonStyle.SECONDARY,
+                view -> requestLockedTest());
+        lockedTestText = addText(testPanel,
+                "Uses a pretend trip. No destination or GPS reading is needed.", 14, false);
+    }
+
+    private LinearLayout addCard(LinearLayout parent, int color) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.setBackground(rounded(color, 18));
+        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+        layout.bottomMargin = dp(12);
+        parent.addView(card, layout);
+        return card;
+    }
+
+    private GradientDrawable rounded(int color, int radiusDp) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(dp(radiusDp));
+        return shape;
+    }
+
+    private enum ButtonStyle {
+        PRIMARY, SECONDARY, STOP
+    }
+
+    private Button addButton(LinearLayout parent, String label, ButtonStyle style,
+                             View.OnClickListener action) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setTextSize(15);
+        button.setAllCaps(false);
+        button.setMinHeight(dp(48));
+        button.setPadding(dp(12), dp(8), dp(12), dp(8));
+        int enabledFill = style == ButtonStyle.PRIMARY ? ACCENT
+                : style == ButtonStyle.STOP ? Color.rgb(252, 234, 231) : SCREEN;
+        int enabledText = style == ButtonStyle.PRIMARY ? Color.WHITE
+                : style == ButtonStyle.STOP ? Color.rgb(121, 34, 32) : INK;
+        StateListDrawable background = new StateListDrawable();
+        background.addState(new int[] { -android.R.attr.state_enabled }, rounded(SCREEN, 12));
+        background.addState(new int[] {}, rounded(enabledFill, 12));
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x2637474F), background, null));
+        button.setTextColor(new ColorStateList(
+                new int[][] { { -android.R.attr.state_enabled }, {} },
+                new int[] { Color.rgb(83, 102, 112), enabledText }));
+        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+        layout.topMargin = dp(6);
+        parent.addView(button, layout);
+        button.setOnClickListener(action);
+        return button;
     }
 
     private static final String ROUTING_SETTINGS = "local_routing";
     private static final String PAIRING_CODE = "pairing_code";
+    private static final String BACKEND_URL = "hosted_origin";
+
+    private void confirmTrip() {
+        if (destination == null || tripStartPending || LiveRouteService.state().active) {
+            return;
+        }
+        if (routeButton != null && getSharedPreferences(ROUTING_SETTINGS, MODE_PRIVATE)
+                .getString(PAIRING_CODE, null) == null) {
+            routeText.setText("Pair your routing backend, then confirm your destination.");
+            pairRoutingBackend();
+            return;
+        }
+        confirmed = true;
+        tripStartPending = routeButton != null;
+        requestPhoneLocation();
+    }
+
+    private void endAutomaticStart() {
+        tripStartPending = false;
+        if (confirmButton != null) {
+            confirmButton.setText("Confirm & start monitoring");
+            confirmButton.setEnabled(destination != null && locationRequest == null
+                    && !LiveRouteService.state().active);
+        }
+    }
 
     private void getDrivingRoutes() {
         if (routeOrigin == null || !confirmed || destination == null) {
@@ -171,26 +293,41 @@ public final class MainActivity extends Activity {
         if (!hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                 && !hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)) {
             clearRouteLookup();
-            routeText.setText("Allow location access, then refresh your location.");
+            endAutomaticStart();
+            routeText.setText("Allow location access, then confirm your destination again.");
             return;
         }
         long ageNanos = SystemClock.elapsedRealtimeNanos() - routeOrigin.getElapsedRealtimeNanos();
         if (ageNanos > 60_000_000_000L) {
             clearRouteLookup();
-            routeText.setText("Refresh your location before getting routes.");
+            endAutomaticStart();
+            routeText.setText("Confirm your destination again to refresh your starting point.");
             return;
         }
 
-        String pairingCode = getSharedPreferences(ROUTING_SETTINGS, MODE_PRIVATE)
-                .getString(PAIRING_CODE, null);
+        SharedPreferences prefs = getSharedPreferences(ROUTING_SETTINGS, MODE_PRIVATE);
+        String pairingCode = prefs.getString(PAIRING_CODE, null);
         if (pairingCode == null) {
+            endAutomaticStart();
             pairRoutingBackend();
             return;
         }
-        fetchRoutes(pairingCode);
+        fetchRoutes(prefs.getString(BACKEND_URL, ""), pairingCode);
     }
 
     private void pairRoutingBackend() {
+        SharedPreferences prefs = getSharedPreferences(ROUTING_SETTINGS, MODE_PRIVATE);
+        LinearLayout fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(dp(20), dp(4), dp(20), dp(4));
+
+        EditText server = new EditText(this);
+        server.setHint("Hosted server URL (blank for USB)");
+        server.setSingleLine(true);
+        server.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        server.setText(prefs.getString(BACKEND_URL, ""));
+        fields.addView(server);
+
         EditText input = new EditText(this);
         input.setHint("Phone pairing code");
         input.setSingleLine(true);
@@ -199,50 +336,62 @@ public final class MainActivity extends Activity {
         input.setSaveEnabled(false);
         input.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         input.setFilters(new InputFilter[] { new InputFilter.LengthFilter(100) });
+        fields.addView(input);
+
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Pair routing backend")
-                .setMessage("Enter the phone pairing code from backend setup on your PC.")
-                .setView(input)
+                .setMessage("Enter the server URL and its pairing code once. Leave the URL blank for USB.")
+                .setView(fields)
                 .setNegativeButton("Cancel", null)
                 .setNeutralButton("Forget pairing", (ignored, button) -> {
-                    getSharedPreferences(ROUTING_SETTINGS, MODE_PRIVATE).edit().remove(PAIRING_CODE).apply();
-                    routeText.setText("Pair with your PC before getting driving routes.");
+                    prefs.edit().remove(PAIRING_CODE).remove(BACKEND_URL).apply();
+                    routeText.setText("Pair with a routing backend before getting driving routes.");
                 })
                 .setPositiveButton("Save", null)
                 .create();
         dialog.setOnDismissListener(ignored -> input.getText().clear());
         dialog.show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            String code = input.getText().toString().trim();
-            if (!code.matches("[A-Za-z0-9_-]{43}")) {
-                input.setError("Use the 43-character phone pairing code from your PC.");
+            String url;
+            try {
+                url = RoutesBackend.hostedOrigin(server.getText().toString());
+            } catch (IllegalArgumentException error) {
+                server.setError("Use the HTTPS address from Render or Cloud Run.");
                 return;
             }
-            getSharedPreferences(ROUTING_SETTINGS, MODE_PRIVATE).edit().putString(PAIRING_CODE, code).apply();
+            String code = input.getText().toString().trim();
+            if (!code.matches("[A-Za-z0-9_-]{43}")) {
+                input.setError("Enter the 43-character phone pairing code for this server.");
+                return;
+            }
+            prefs.edit().putString(PAIRING_CODE, code).putString(BACKEND_URL, url).apply();
             dialog.dismiss();
-            routeText.setText("Pairing code saved. Tap Get driving routes after confirming your destination.");
+            routeText.setText(url.isEmpty() ? "USB backend paired." : "Hosted backend paired.");
         });
     }
 
-    private void fetchRoutes(String pairingCode) {
+    private void fetchRoutes(String hostedOrigin, String pairingCode) {
         int version = ++routeVersion;
         Location origin = routeOrigin;
         MapsLink.Destination confirmedDestination = destination;
         liveRoutes = List.of();
         showMonitoringStatus();
         routeButton.setEnabled(false);
-        routeText.setText("Asking Google Maps for possible routes…");
+        routeText.setText(hostedOrigin.isEmpty() ? "Asking Google Maps for possible routes…"
+                : "Getting routes. A free server may take about a minute to wake up.");
 
         pendingRoutes = routeWorker.submit(() -> {
             RoutesBackend.Result result;
             try {
                 result = RoutesBackend.find(
-                        pairingCode, origin.getLatitude(), origin.getLongitude(), confirmedDestination);
+                        hostedOrigin, pairingCode, origin.getLatitude(), origin.getLongitude(), confirmedDestination);
             } catch (RoutesBackend.RequestFailure error) {
                 result = new RoutesBackend.Result(error.getMessage(), List.of());
             } catch (IOException error) {
                 result = new RoutesBackend.Result(
-                        "Could not reach the PC backend. Check that it is running and USB is set up.",
+                        hostedOrigin.isEmpty()
+                                ? "Could not reach the PC backend. Check that it is running and USB is set up."
+                                : "Could not reach the hosted backend. Check internet access and the server URL, then retry.",
                         List.of());
             } catch (JSONException | IllegalArgumentException error) {
                 result = new RoutesBackend.Result(
@@ -256,7 +405,12 @@ public final class MainActivity extends Activity {
                     liveRoutes = received.lines;
                     routeText.setText(received.summary);
                     routeButton.setEnabled(true);
-                    showMonitoringStatus();
+                    if (tripStartPending && screenVisible && !liveRoutes.isEmpty()) {
+                        requestLiveMonitoring();
+                    } else {
+                        endAutomaticStart();
+                        showMonitoringStatus();
+                    }
                 }
             });
         });
@@ -278,42 +432,123 @@ public final class MainActivity extends Activity {
     }
 
     private void addMonitoringControls(LinearLayout content) {
-        addText(content, "Live monitoring", 22, true);
+        addText(content, "Live monitoring", 21, true);
         monitoringStatus = addText(content, "Monitoring is off.", 16, false);
-        startMonitoring = new Button(this);
-        startMonitoring.setText("Start monitoring");
+        monitoringStatus.setPadding(dp(12), dp(10), dp(12), dp(10));
+        monitoringStatus.setBackground(rounded(SCREEN, 12));
+        startMonitoring = addButton(content, "Start monitoring", ButtonStyle.PRIMARY,
+                view -> requestLiveMonitoring());
         startMonitoring.setEnabled(false);
-        startMonitoring.setOnClickListener(view -> requestLiveMonitoring());
-        content.addView(startMonitoring);
-
-        stopMonitoring = new Button(this);
-        stopMonitoring.setText("Stop monitoring");
-        stopMonitoring.setEnabled(false);
-        stopMonitoring.setOnClickListener(view -> {
+        stopMonitoring = addButton(content, "Stop monitoring", ButtonStyle.STOP, view -> {
             LiveRouteService.stop(this);
             monitoringFeedback.setText("");
             showMonitoringStatus();
         });
-        content.addView(stopMonitoring);
+        stopMonitoring.setVisibility(View.GONE);
 
-        Button preferences = new Button(this);
-        preferences.setText("Monitoring settings");
-        preferences.setOnClickListener(view -> showMonitoringSettings());
-        content.addView(preferences);
-        monitoringFeedback = addText(content, "", 16, false);
+        addButton(content, "Monitoring settings", ButtonStyle.SECONDARY,
+                view -> showMonitoringSettings());
+        addButton(content, "Trip summary", ButtonStyle.SECONDARY, view ->
+                new AlertDialog.Builder(this).setTitle("Trip summary")
+                        .setMessage(LiveRouteService.tripSummary())
+                        .setPositiveButton("Done", null).show());
+        addButton(content, "Share a check-in", ButtonStyle.SECONDARY, view -> previewCheckIn());
+        addButton(content, "End check-in link", ButtonStyle.SECONDARY,
+                view -> requestCheckIn(0, 0, 0, 0, true));
+        monitoringFeedback = addText(content, "", 15, false);
+    }
+
+    private void previewCheckIn() {
+        Location fix = LiveRouteService.recentPosition();
+        if (fix == null || !fix.hasAccuracy() || fix.getAccuracy() > 100) {
+            monitoringFeedback.setText("Wait for a fresh GPS reading before sharing.");
+            return;
+        }
+        double latitude = Math.round(fix.getLatitude() * 100_000) / 100_000.0;
+        double longitude = Math.round(fix.getLongitude() * 100_000) / 100_000.0;
+        double accuracy = Math.ceil(fix.getAccuracy());
+        long capturedAt = fix.getTime();
+        String time = java.text.DateFormat.getDateTimeInstance(
+                java.text.DateFormat.MEDIUM, java.text.DateFormat.MEDIUM)
+                .format(new java.util.Date(capturedAt));
+        new AlertDialog.Builder(this)
+                .setTitle("Share one location")
+                .setMessage(String.format(Locale.ROOT,
+                        "%.5f, %.5f\n%s · about %.0f m accuracy\n\n"
+                                + "Anyone with the link can view this point for 10 minutes. "
+                                + "Your location will not update. You can end the link here.",
+                        latitude, longitude, time, accuracy))
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Create and share link",
+                        (dialog, which) -> requestCheckIn(latitude, longitude, capturedAt, accuracy, false))
+                .show();
+    }
+
+    private void requestCheckIn(double latitude, double longitude, long capturedAt,
+                                double accuracy, boolean end) {
+        if (checkInBusy) {
+            return;
+        }
+        SharedPreferences saved = getSharedPreferences(ROUTING_SETTINGS, MODE_PRIVATE);
+        String origin = saved.getString(BACKEND_URL, "");
+        String pairing = saved.getString(PAIRING_CODE, "");
+        if (origin.isEmpty() || pairing.isEmpty()) {
+            monitoringFeedback.setText("Pair with the hosted backend before using check-in sharing.");
+            return;
+        }
+        checkInBusy = true;
+        monitoringFeedback.setText(end ? "Ending check-in link…" : "Creating a check-in link…");
+        routeWorker.submit(() -> {
+            try {
+                if (end) {
+                    CheckInClient.end(origin, pairing);
+                    runOnUiThread(() -> finishCheckIn("Check-in link ended.", null));
+                } else {
+                    String link = CheckInClient.create(origin, pairing, latitude, longitude, capturedAt, accuracy);
+                    runOnUiThread(() -> finishCheckIn("Check-in link expires in 10 minutes.", link));
+                }
+            } catch (IOException | JSONException | IllegalArgumentException error) {
+                String message = error.getMessage();
+                if (message == null || !message.startsWith("Sentinel")
+                        && !message.startsWith("Your hosted") && !message.startsWith("Pair with")
+                        && !message.startsWith("The location")) {
+                    message = "Check-in sharing is unavailable. Try again with an internet connection.";
+                }
+                String feedback = message;
+                runOnUiThread(() -> finishCheckIn(feedback, null));
+            }
+        });
+    }
+
+    private void finishCheckIn(String message, String link) {
+        checkInBusy = false;
+        if (isDestroyed()) {
+            return;
+        }
+        monitoringFeedback.setText(message);
+        if (link != null && hasWindowFocus()) {
+            Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, "I shared a Sentinel check-in with you: " + link);
+            startActivity(Intent.createChooser(share, "Share Sentinel check-in"));
+        } else if (link != null) {
+            monitoringFeedback.setText("Reopen Sentinel to create a share link. The previous link expires in 10 minutes.");
+        }
     }
 
     private void requestLiveMonitoring() {
-        if (liveRoutes.isEmpty() || LiveRouteService.state().active) {
+        if (liveRoutes.isEmpty() || LiveRouteService.state().active || !screenVisible) {
+            endAutomaticStart();
             return;
         }
         if (!hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            livePermissionRoute = routeVersion;
             requestPermissions(new String[] {
                 Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION
             }, LIVE_LOCATION_PERMISSION);
             return;
         }
         if (Build.VERSION.SDK_INT >= 33 && !hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
+            livePermissionRoute = routeVersion;
             requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS },
                     LIVE_NOTIFICATION_PERMISSION);
             return;
@@ -321,12 +556,17 @@ public final class MainActivity extends Activity {
 
         LiveSettings settings = LiveSettings.load(this);
         if (!LiveRouteService.prepareNotifications(getSystemService(NotificationManager.class), settings)) {
+            endAutomaticStart();
             monitoringFeedback.setText("Enable live monitoring notifications in Android settings and try again.");
             return;
         }
         monitoringFeedback.setText("");
         LiveRouteService.start(this, liveRoutes, settings);
+        endAutomaticStart();
         showMonitoringStatus();
+        if (LiveRouteService.state().active) {
+            tripScroll.post(() -> tripScroll.smoothScrollTo(0, monitoringCard.getTop()));
+        }
     }
 
     private void showMonitoringStatus() {
@@ -337,11 +577,21 @@ public final class MainActivity extends Activity {
         String text = state.message;
         if (state.active) {
             text += "\n" + state.routeCount + (state.routeCount == 1 ? " expected route" : " expected routes")
-                    + " · " + state.readingCount + " GPS readings";
+                    + " · " + state.readingCount
+                    + (state.readingCount == 1 ? " GPS reading" : " GPS readings");
+            long age = LiveRouteService.lastReadingAgeMs();
+            if (age >= 0) {
+                text += "\nLast GPS update " + NudgeDetails.duration(age / 1_000) + " ago";
+            }
         }
-        monitoringStatus.setText(text);
-        startMonitoring.setEnabled(!state.active && !liveRoutes.isEmpty());
-        stopMonitoring.setEnabled(state.active);
+        if (!text.contentEquals(monitoringStatus.getText())) {
+            monitoringStatus.setText(text);
+        }
+        startMonitoring.setVisibility(state.active ? View.GONE : View.VISIBLE);
+        startMonitoring.setEnabled(!liveRoutes.isEmpty());
+        stopMonitoring.setVisibility(state.active ? View.VISIBLE : View.GONE);
+        confirmButton.setEnabled(destination != null && !state.active
+                && !tripStartPending && locationRequest == null);
     }
 
     private void showMonitoringSettings() {
@@ -351,20 +601,19 @@ public final class MainActivity extends Activity {
         fields.setPadding(dp(20), dp(4), dp(20), dp(4));
         ScrollView scroll = new ScrollView(this);
         scroll.addView(fields);
-        EditText margin = addNumber(fields, "Route margin (metres)", saved.marginMetres);
-        EditText wait = addNumber(fields, "Off-route wait (seconds)", saved.offRouteSeconds);
-        EditText recovery = addNumber(fields, "Back near route to reset (seconds)", saved.recoverySeconds);
-        EditText gap = addNumber(fields, "Missing GPS wait (seconds)", saved.gapSeconds);
-
-        CheckBox offRouteNudge = new CheckBox(this);
-        offRouteNudge.setText("Off-route nudge");
-        offRouteNudge.setChecked(saved.offRouteNudge);
-        fields.addView(offRouteNudge);
-        CheckBox gapNudge = new CheckBox(this);
-        gapNudge.setText("Missing GPS nudge");
-        gapNudge.setChecked(saved.gapNudge);
-        fields.addView(gapNudge);
         TextView feedback = addText(fields, "Changes apply to the next trip.", 14, false);
+
+        Switch offRouteNudge = addSwitch(fields, "Off-route nudge", saved.offRouteNudge);
+        EditText wait = addNumber(fields, "Off-route wait (seconds)", saved.offRouteSeconds);
+        EditText margin = addNumber(fields, "Route margin (metres)", saved.marginMetres);
+        EditText recovery = addNumber(fields, "Back near route to reset (seconds)", saved.recoverySeconds);
+        Switch directionNudge = addSwitch(fields, "Possible turnaround (experimental)", saved.directionNudge);
+
+        Switch longStopNudge = addSwitch(fields, "Long-stop nudge", saved.longStopNudge);
+        EditText stopWait = addNumber(fields, "Long-stop wait (seconds)", saved.longStopSeconds);
+
+        Switch gapNudge = addSwitch(fields, "Missing GPS nudge", saved.gapNudge);
+        EditText gap = addNumber(fields, "Missing GPS wait (seconds)", saved.gapSeconds);
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Monitoring settings")
                 .setView(scroll)
@@ -375,7 +624,8 @@ public final class MainActivity extends Activity {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             try {
                 new LiveSettings(number(margin), number(wait), number(recovery), number(gap),
-                        offRouteNudge.isChecked(), gapNudge.isChecked()).save(this);
+                        number(stopWait), offRouteNudge.isChecked(), gapNudge.isChecked(),
+                        longStopNudge.isChecked(), directionNudge.isChecked()).save(this);
                 dialog.dismiss();
             } catch (NumberFormatException error) {
                 feedback.setText("Enter a whole number in every field.");
@@ -383,6 +633,17 @@ public final class MainActivity extends Activity {
                 feedback.setText(error.getMessage());
             }
         });
+    }
+
+    private Switch addSwitch(LinearLayout parent, String label, boolean checked) {
+        Switch control = new Switch(this);
+        control.setText(label);
+        control.setTextColor(INK);
+        control.setTextSize(16);
+        control.setMinHeight(dp(48));
+        control.setChecked(checked);
+        parent.addView(control, new LinearLayout.LayoutParams(-1, -2));
+        return control;
     }
 
     private EditText addNumber(LinearLayout parent, String label, int value) {
@@ -438,7 +699,7 @@ public final class MainActivity extends Activity {
             startForegroundService(new Intent(this, LockedRouteService.class));
             lockedTestText.setText("Lock your phone now. Check for one test nudge after about 40 seconds.");
         } catch (IllegalStateException | SecurityException error) {
-            lockedTestText.setText("Could not start the test. Keep SENTINEL open and try again.");
+            lockedTestText.setText("Could not start the test. Keep Sentinel open and try again.");
         }
     }
 
@@ -455,7 +716,7 @@ public final class MainActivity extends Activity {
         NotificationManager manager = getSystemService(NotificationManager.class);
         String channelId = "sentinel_test";
         manager.createNotificationChannel(new NotificationChannel(
-                channelId, "SENTINEL tests", NotificationManager.IMPORTANCE_DEFAULT));
+                channelId, "Sentinel tests", NotificationManager.IMPORTANCE_DEFAULT));
         if (!manager.areNotificationsEnabled()
                 || manager.getNotificationChannel(channelId).getImportance()
                     == NotificationManager.IMPORTANCE_NONE) {
@@ -468,7 +729,7 @@ public final class MainActivity extends Activity {
         try {
             manager.notify(1, new Notification.Builder(this, channelId)
                     .setSmallIcon(android.R.drawable.ic_dialog_info)
-                    .setContentTitle("SENTINEL test notification")
+                    .setContentTitle("Sentinel test notification")
                     .setContentText("This is a test. No trip is being monitored.")
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
                     .setContentIntent(openApp)
@@ -484,7 +745,11 @@ public final class MainActivity extends Activity {
         TextView text = new TextView(this);
         text.setText(value);
         text.setTextSize(size);
-        text.setTextColor(Color.rgb(20, 39, 53));
+        text.setTextColor(INK);
+        text.setLineSpacing(dp(2), 1f);
+        if (bold && size >= 20) {
+            text.setAccessibilityHeading(true);
+        }
         if (bold) {
             text.setTypeface(null, Typeface.BOLD);
         }
@@ -498,22 +763,37 @@ public final class MainActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
-    private void showShare(Intent intent) {
+    private int resetDestination() {
         int version = ++shareVersion;
-        clearRouteLookup();
+        if (destinationPicker != null) {
+            destinationPicker.dismiss();
+            destinationPicker = null;
+        }
         if (pendingLink != null) {
             pendingLink.cancel(true);
         }
         endLocationRequest();
         confirmed = false;
         destination = null;
-        confirmButton.setText("Confirm destination");
-        confirmButton.setEnabled(false);
+        endAutomaticStart();
+        clearRouteLookup();
         mapButton.setVisibility(View.GONE);
         locationText.setText("Available after you confirm a destination.");
+        return version;
+    }
 
+    private void showDestination(MapsLink.Destination selected) {
+        destination = selected;
+        destinationText.setText(selected.coordinates == null ? selected.label
+                : selected.label + "\n" + selected.coordinates);
+        mapButton.setVisibility(View.VISIBLE);
+        endAutomaticStart();
+    }
+
+    private void showShare(Intent intent) {
+        int version = resetDestination();
         if (!Intent.ACTION_SEND.equals(intent.getAction())) {
-            destinationText.setText("In Google Maps, tap Share and choose SENTINEL.");
+            destinationText.setText("Choose a destination here or share one from Google Maps.");
             return;
         }
         if (!"text/plain".equalsIgnoreCase(intent.getType())) {
@@ -529,11 +809,7 @@ public final class MainActivity extends Activity {
                         sharedText == null ? null : sharedText.toString());
                 runOnUiThread(() -> {
                     if (version == shareVersion && !isDestroyed()) {
-                        destination = result;
-                        destinationText.setText(result.coordinates == null ? result.label
-                                : result.label + "\n" + result.coordinates);
-                        mapButton.setVisibility(View.VISIBLE);
-                        confirmButton.setEnabled(true);
+                        showDestination(result);
                     }
                 });
             } catch (IllegalArgumentException | IOException error) {
@@ -559,7 +835,8 @@ public final class MainActivity extends Activity {
         confirmButton.setEnabled(false);
         clearRouteLookup();
         if (!hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                && !hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+                && (tripStartPending || !hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION))) {
+            locationPermissionDestination = shareVersion;
             requestPermissions(new String[] {
                 Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION
             }, LOCATION_PERMISSION);
@@ -571,11 +848,16 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
+        if ((requestCode == LIVE_LOCATION_PERMISSION || requestCode == LIVE_NOTIFICATION_PERMISSION)
+                && livePermissionRoute != routeVersion) {
+            return;
+        }
         if (requestCode == LIVE_LOCATION_PERMISSION) {
             if (hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
                 requestLiveMonitoring();
             } else {
-                monitoringFeedback.setText("Enable precise location for SENTINEL in Android settings.");
+                endAutomaticStart();
+                monitoringFeedback.setText("Enable precise location for Sentinel in Android settings.");
             }
             return;
         }
@@ -583,6 +865,7 @@ public final class MainActivity extends Activity {
             if (hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
                 requestLiveMonitoring();
             } else {
+                endAutomaticStart();
                 monitoringFeedback.setText("Allow notifications before starting live monitoring.");
             }
             return;
@@ -603,12 +886,15 @@ public final class MainActivity extends Activity {
             }
             return;
         }
-        if (requestCode != LOCATION_PERMISSION || !confirmed) {
+        if (requestCode != LOCATION_PERMISSION || !confirmed || locationPermissionDestination != shareVersion
+                || !screenVisible) {
             return;
         }
         if (hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                || hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+                || (!tripStartPending && hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION))) {
             readPhoneLocation();
+        } else if (hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            showLocationResult("Choose Precise location to start route monitoring.");
         } else {
             showLocationResult("Location access was declined. Allow access and try again when ready.");
         }
@@ -664,20 +950,24 @@ public final class MainActivity extends Activity {
         String accuracy = location.hasAccuracy()
                 ? String.format(Locale.ROOT, "Estimated accuracy %.0f m", location.getAccuracy())
                 : "Accuracy unavailable";
-        showLocationResult((precise ? "" : "Approximate location\n") + coordinates + "\n" + accuracy);
-        confirmButton.setText("Refresh location");
+        endLocationRequest();
+        locationText.setText((precise ? "" : "Approximate location\n") + coordinates + "\n" + accuracy);
         routeOrigin = location;
         if (routeButton != null) {
             routeButton.setEnabled(true);
             routeText.setText("Use this location to request possible driving routes.");
+        }
+        if (tripStartPending && screenVisible) {
+            getDrivingRoutes();
+        } else {
+            endAutomaticStart();
         }
     }
 
     private void showLocationResult(String message) {
         endLocationRequest();
         locationText.setText(message);
-        confirmButton.setText("Try location again");
-        confirmButton.setEnabled(true);
+        endAutomaticStart();
     }
 
     private void endLocationRequest() {
@@ -693,7 +983,17 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        screenVisible = true;
+    }
+
+    @Override
     protected void onStop() {
+        screenVisible = false;
+        livePermissionRoute = -1;
+        locationPermissionDestination = -1;
+        endAutomaticStart();
         if (locationRequest != null) {
             showLocationResult("Location check paused. Try again when ready.");
         }
@@ -705,6 +1005,10 @@ public final class MainActivity extends Activity {
         endLocationRequest();
         clearRouteLookup();
         routeWorker.shutdownNow();
+        if (destinationPicker != null) {
+            destinationPicker.dismiss();
+        }
+        searchWorker.shutdownNow();
         linkWorker.shutdownNow();
         super.onDestroy();
     }

@@ -12,7 +12,9 @@
 
     <application
         android:allowBackup="false"
-        android:label="SENTINEL"
+        android:label="Sentinel"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:usesCleartextTraffic="false">
         <activity
@@ -29,6 +31,10 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".NudgeDetailActivity"
+            android:exported="false"
+            android:label="Nudge details" />
         <service
             android:name=".LockedRouteService"
             android:exported="false"
