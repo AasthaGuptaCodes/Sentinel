@@ -1,6 +1,6 @@
 # SENTINEL first demo architecture
 
-This is the architecture for review before implementation. The agreed passenger behaviour and default settings are in [DECISIONS.md](DECISIONS.md).
+This document describes the architecture of the simulated desktop replay.
 
 ## What the demo does
 

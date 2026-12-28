@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from math import hypot
 
-from route_status import classify_route_reading
+from .route_status import classify_route_reading
 
 
 Point = tuple[float, float]

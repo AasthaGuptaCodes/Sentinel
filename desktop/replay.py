@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Iterator
 
-from journey import Event, JourneyEngine, Point, Reading, Settings
+from .journey import Event, JourneyEngine, Point, Reading, Settings
 
 
 ROUTES = (

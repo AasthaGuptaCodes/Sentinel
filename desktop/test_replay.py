@@ -3,8 +3,8 @@
 from dataclasses import replace
 import unittest
 
-from journey import JourneyEngine, Reading, Settings, distance_to_segment
-from replay import ROUTES, SCENARIOS, Scenario, replay
+from .journey import JourneyEngine, Reading, Settings, distance_to_segment
+from .replay import ROUTES, SCENARIOS, Scenario, replay
 
 
 class ReplayTests(unittest.TestCase):
